@@ -94,6 +94,48 @@ class FloatTests(unittest.TestCase):
                 state = guest_state(self.directory, guest)
                 self.assertEqual(state["registers"][3], 0 if taken else 1)
 
+    def test_long_iff_relations_and_signed_zero(self):
+        # Bit 7 of the second word selects floating comparison. Negative
+        # floats have the opposite order from their integer bit patterns.
+        for op, outcomes in ((0xff42, (False, True, True)), (0xff43, (True, False, False)),
+                             (0xff48, (False, False, True)), (0xff49, (True, True, False)),
+                             (0xff4a, (False, True, True)), (0xff4b, (True, False, False)),
+                             (0xff4c, (False, False, True)), (0xff4d, (True, True, False))):
+            operands = ((0xc0000000, 0xbf800000), (0x80000000, 0), (0xbf800000, 0xc0000000))
+            for (left, right), taken in zip(operands, outcomes):
+                with self.subTest(op=hex(op), left=hex(left), right=hex(right)):
+                    guest = Guest()
+                    guest.literal(12, left)
+                    guest.literal(13, right)
+                    guest.literal(3, 0)
+                    guest.emit(op, 0xcd80, 3)  # skip one six-byte literal when taken
+                    guest.literal(3, 1)
+                    state = guest_state(self.directory, guest)
+                    self.assertEqual(state["registers"][3], 0 if taken else 1)
+                    self.assertEqual(state["instructions"], guest.instructions - int(taken))
+
+    def test_long_iff_negative_displacement(self):
+        guest = Guest()
+        guest.literal(1, 0)
+        guest.literal(2, 0x3f800000)  # 1.0
+        guest.literal(3, 0x40000000)  # 2.0
+        guest.emit(0xe53f, 0x1210)    # r1 = r1 + r2 (f)
+        guest.emit(0xff43, 0x1380, 0xfffb)  # iff (r1 < r3) goto -10
+        state = guest_state(self.directory, guest)
+        self.assertEqual(state["registers"][1], 0x40000000)
+        self.assertEqual(state["instructions"], 7)
+
+    def test_long_iff_rejects_reserved_bits_and_nonfinite_operands(self):
+        for fields, message in ((0x1281, "unsupported instruction"), (0x1280, "unmeasured")):
+            with self.subTest(fields=hex(fields)):
+                guest = Guest()
+                guest.literal(1, 0x7f800000)
+                guest.literal(2, 0)
+                guest.emit(0xff4c, fields, 0)
+                result = run_guest(self.directory, guest)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+
     def test_iff_blocks_compare_as_floats(self):
         # EE11 0080 "iff (r1 > r0) {", captured on an FM-1 (bit 7 of the
         # second word selects the float compare of the register IF block).
