@@ -485,9 +485,10 @@ static uint32_t decode_operation(PiDisasContext *d, uint32_t here, uint16_t op)
         check_stack(d);
     } else if ((op & 0xfff0) == 0xe160 || (op & 0xfff0) == 0xe170) {
         uint16_t x = fetch(d, here + 2);
-        unsigned mode = (x >> 10) & 3;
-        uint32_t mask = mode ? packed_mask(x) : x & 1023;
-        tcg_gen_andi_i32(gpr[op & 15], read_gpr(d, x >> 12), op & 16 ? ~mask : mask);
+        // Mode zero still selects a byte replication pattern (E163 3355: r3 &= 0x55555555).
+        uint32_t mask = packed_mask(x);
+        if (op & 16) { mask = ~mask; }
+        tcg_gen_andi_i32(gpr[op & 15], read_gpr(d, x >> 12), mask);
         next = here + 4;
     } else if ((op & 0xfff0) == 0xe140 || (op & 0xfff0) == 0xe150) {
         uint16_t x = fetch(d, here + 2);
@@ -788,7 +789,8 @@ static uint32_t decode_operation(PiDisasContext *d, uint32_t here, uint16_t op)
     } else if ((op & 0xffc0) == 0xea40) {
         uint16_t x = fetch(d, here + 2);
         TCGv_i32 addr = tcg_temp_new_i32();
-        tcg_gen_addi_i32(addr, read_gpr(d, x >> 12), (op & 63) * 4);
+        // EA7E 03FF stores at r0 - 8, not r0 + 248.
+        tcg_gen_addi_i32(addr, read_gpr(d, x >> 12), sext(op & 63, 6) * 4);
         store(d, tcg_constant_i32(packed_mask(x)), addr, MO_LEUL | MO_ALIGN);
         next = here + 4;
     } else if ((op & 0xffe0) == 0xef00 || (op & 0xffe0) == 0xefc0 ||
