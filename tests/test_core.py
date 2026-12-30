@@ -57,6 +57,45 @@ class EmulatorTests(unittest.TestCase):
         self.assertIn("FIRMWARE", result.stdout)
         self.assertIn("--headless", result.stdout)
 
+    def test_packed_and_masks_replicate_before_complement(self):
+        for encoded, mask in ((0x0055, 0x55), (0x0155, 0x00550055),
+                              (0x0255, 0x55005500), (0x0355, 0x55555555),
+                              (0x0333, 0x33333333), (0x030f, 0x0f0f0f0f), (0x047f, 0xff000000)):
+            with self.subTest(encoded=hex(encoded)):
+                guest = seeded_guest()
+                guest.literal(3, 0xffffffff)
+                guest.emit(0xe17c, 0x3000 | encoded)  # r12 = r3 & ~mask
+                guest.emit(0xe163, 0x3000 | encoded)  # r3 = r3 & mask
+                registers = list(SEEDS)
+                registers[3], registers[12] = mask, 0xffffffff ^ mask
+                self.assert_guest(guest, registers)
+
+    def test_parallel_packed_and_reads_incoming_register(self):
+        guest = Guest()
+        guest.write(INSPECTION, 0x11223344)
+        guest.literal(1, INSPECTION)
+        guest.literal(3, 0xffffffff)
+        guest.emit(0xf167, 0x3355, 0x6013)  # r7 = r3 & 0x55555555 # r3 = [r1]
+        state = guest_state(self.directory, guest)
+        self.assertEqual(state["registers"][7], 0x55555555)
+        self.assertEqual(state["registers"][3], 0x11223344)
+        self.assertEqual(state["instructions"], guest.instructions)
+
+    def test_packed_store_signed_word_displacement(self):
+        for op, offset in ((0xea60, -128), (0xea7e, -8), (0xea40, 0), (0xea5f, 124)):
+            with self.subTest(offset=offset):
+                guest = Guest()
+                guest.write(INSPECTION, 0)
+                guest.write(INSPECTION + 256, 0x12345678)
+                guest.literal(0, INSPECTION - offset)
+                guest.emit(op, 0x03ff)
+                guest.literal(1, INSPECTION + 256)
+                guest.load(2, 1)
+                state = guest_state(self.directory, guest)
+                self.assertEqual(state["inspection"][0], 0xffffffff)
+                self.assertEqual(state["registers"][2], 0x12345678)
+                self.assertEqual(state["registers"][0], INSPECTION - offset)
+
     def test_qualified_packed_or_reads_incoming_load_destination(self):
         guest = Guest()
         guest.write(INSPECTION, 0x8000beef)

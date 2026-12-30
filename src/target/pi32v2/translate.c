@@ -485,9 +485,10 @@ static uint32_t decode_operation(PiDisasContext *d, uint32_t here, uint16_t op)
         check_stack(d);
     } else if ((op & 0xfff0) == 0xe160 || (op & 0xfff0) == 0xe170) {
         uint16_t x = fetch(d, here + 2);
-        unsigned mode = (x >> 10) & 3;
-        uint32_t mask = mode ? packed_mask(x) : x & 1023;
-        tcg_gen_andi_i32(gpr[op & 15], read_gpr(d, x >> 12), op & 16 ? ~mask : mask);
+        // Mode zero still selects a byte replication pattern (E163 3355: r3 &= 0x55555555).
+        uint32_t mask = packed_mask(x);
+        if (op & 16) { mask = ~mask; }
+        tcg_gen_andi_i32(gpr[op & 15], read_gpr(d, x >> 12), mask);
         next = here + 4;
     } else if ((op & 0xfff0) == 0xe140 || (op & 0xfff0) == 0xe150) {
         uint16_t x = fetch(d, here + 2);
@@ -788,16 +789,20 @@ static uint32_t decode_operation(PiDisasContext *d, uint32_t here, uint16_t op)
     } else if ((op & 0xffc0) == 0xea40) {
         uint16_t x = fetch(d, here + 2);
         TCGv_i32 addr = tcg_temp_new_i32();
-        tcg_gen_addi_i32(addr, read_gpr(d, x >> 12), (op & 63) * 4);
+        // EA7E 03FF stores at r0 - 8, not r0 + 248.
+        tcg_gen_addi_i32(addr, read_gpr(d, x >> 12), sext(op & 63, 6) * 4);
         store(d, tcg_constant_i32(packed_mask(x)), addr, MO_LEUL | MO_ALIGN);
         next = here + 4;
-    } else if ((op & 0xffe0) == 0xef00 || (op & 0xffe0) == 0xefc0 ||
+    } else if ((op & 0xffc0) == 0xef00 || (op & 0xffe0) == 0xefc0 ||
                (op & 0xffe0) == 0xef80 || op == 0xe864 || op == 0xe866) {
         uint16_t x = fetch(d, here + 2);
         unsigned kind = x & 3;
         TCGv_i32 addr = tcg_temp_new_i32(), value = tcg_temp_new_i32();
-        tcg_gen_addi_i32(addr, read_gpr(d, x >> 12), op == 0xe864 || op == 0xe866 ? x & 252 :
-                          (op & 31) * 4);
+        // Packed OR has a signed word displacement (EF3E 003F: [r0-8] |= 0x3f).
+        // Register updates instead take an unsigned byte offset from the second word.
+        int32_t offset = sext(op & 63, 6) * 4;
+        if (op == 0xe864 || op == 0xe866) { offset = x & 252; }
+        tcg_gen_addi_i32(addr, read_gpr(d, x >> 12), offset);
         load(d, value, addr, MO_LEUL | MO_ALIGN);
         if ((op & 0xffe0) == 0xefc0) { tcg_gen_andi_i32(value, value, ~packed_mask(x)); }
         else if ((op & 0xffe0) == 0xef80) { tcg_gen_andi_i32(value, value, packed_mask(x)); }
@@ -969,6 +974,21 @@ static uint32_t decode_operation(PiDisasContext *d, uint32_t here, uint16_t op)
         if (base == dest) { goto illegal; }
         tcg_gen_add_i32(gpr[base], read_gpr(d, base), read_gpr(d, (x >> 8) & 15));
         load(d, gpr[dest], gpr[base], x & 2 ? MO_SB : MO_UB);
+        next = here + 4;
+    } else if (op == 0xeede) {
+        /* EEDE 4630: r4 = b[r3++=r6] (u). EEDE 7101: b[r0++=r1] = r7.
+         * Capture the incoming stride before a load can overwrite it. */
+        uint16_t x = fetch(d, here + 2);
+        unsigned kind = x & 15, base = (x >> 4) & 15, data = x >> 12;
+        if (kind > 1 || (kind == 0 && base == data)) { goto illegal; }
+        TCGv_i32 advanced = tcg_temp_new_i32();
+        tcg_gen_add_i32(advanced, read_gpr(d, base), read_gpr(d, (x >> 8) & 15));
+        if (kind == 1) {
+            store(d, read_gpr(d, data), read_gpr(d, base), MO_UB);
+        } else {
+            load(d, gpr[data], read_gpr(d, base), MO_UB);
+        }
+        tcg_gen_mov_i32(gpr[base], advanced);
         next = here + 4;
     } else if ((op & 0xfff8) == 0xecd0 && (fetch(d, here + 2) & 3) == 3) {
         uint16_t x = fetch(d, here + 2);
@@ -1255,11 +1275,13 @@ static uint32_t decode_operation(PiDisasContext *d, uint32_t here, uint16_t op)
         tcg_gen_addi_i32(addr, spr[SP], x & 4094);
         load(d, gpr[x >> 12], addr, MO_LESW | MO_ALIGN);
         next = here + 4;
-    } else if (op == 0xe9dc) {
+    } else if (op == 0xe9dc || op == 0xe9dd) {
         uint16_t x = fetch(d, here + 2);
         TCGv_i32 addr = tcg_temp_new_i32();
+        MemOp width = MO_UB;
+        if (op == 0xe9dd) { width = MO_SB; }
         tcg_gen_addi_i32(addr, spr[SP], x & 4095);
-        load(d, gpr[x >> 12], addr, MO_UB);
+        load(d, gpr[x >> 12], addr, width);
         next = here + 4;
     } else if (op == 0xe9de) {
         uint16_t x = fetch(d, here + 2);
@@ -1514,13 +1536,23 @@ static uint32_t decode_operation(PiDisasContext *d, uint32_t here, uint16_t op)
                op == 0xff4b || op == 0xff4c || op == 0xff4d) {
         uint16_t x = fetch(d, here + 2), displacement = fetch(d, here + 4);
         TCGCond cond;
-        TCGv_i32 right;
+        TCGv_i32 left = read_gpr(d, x >> 12), right;
         if (op == 0xff0a || op == 0xff0b || op == 0xff0d) {
             /* Saved vendor literals and independent full-state probes resolve
              * primary unsigned/packed operand contradictions as signed12. */
             /* Vendor FF0A/5460 0007 (Felucca 0x020329f2): ifs (r5 >= 1120). */
             cond = op == 0xff0a ? TCG_COND_GE : op == 0xff0b ? TCG_COND_LT : TCG_COND_LE;
             right = tcg_constant_i32(sext(x & 4095, 12));
+        } else if (op >= 0xff42 && (x & 255) == 0x80) {
+            /* Long IFF: FF4C 2580 compares r2 > r5 as floats. The condition
+             * nibble maps to the same slots as the short IFF branches. */
+            unsigned slot = 0x80 | ((op & 15) << 3);
+            TCGv_i32 taken = tcg_temp_new_i32();
+            gen_helper_pi32v2_fcmp(taken, tcg_env, tcg_constant_i32(slot),
+                                   left, read_gpr(d, (x >> 8) & 15));
+            left = taken;
+            right = tcg_constant_i32(0);
+            cond = TCG_COND_NE;
         } else {
             if (x & 255) { goto illegal; }
             switch (op) {
@@ -1545,8 +1577,7 @@ static uint32_t decode_operation(PiDisasContext *d, uint32_t here, uint16_t op)
         if (op == 0xff49) {
             transfer_end(next, PI32V2_END_FF49);
         }
-        count(d); compare_branch(d, next + (int16_t)displacement * 2, next, cond,
-                                 read_gpr(d, x >> 12), right);
+        count(d); compare_branch(d, next + (int16_t)displacement * 2, next, cond, left, right);
     } else if (op == 0xff41) {
         uint16_t x = fetch(d, here + 2), displacement = fetch(d, here + 4);
         if (x & 255) { goto illegal; }
